@@ -10,7 +10,7 @@
 
 // キャッシュ名にバージョンを入れておき、更新のたびにこの値を変えることで
 // 新しいService Workerが「更新あり」と判定されるようにする
-const CACHE_VERSION = 'ikoma-shukkin-v232';
+const CACHE_VERSION = 'ikoma-shukkin-v233';
 const CACHE_FILES = [
     './',
     './index.html',
@@ -49,7 +49,9 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys().then((keys) =>
-            Promise.all(keys.filter((k) => k !== CACHE_VERSION).map((k) => caches.delete(k)))
+            // 控えの置き場は同じ住所のアプリ全部で1つ。ほかの検索くんや、ほんやくくんの控えは消さない
+            // （2027-01-02。前は自分以外を全部消していて、2つ入れている人は片方が圏外で開けなくなっていた）
+            Promise.all(keys.filter((k) => k.indexOf('ikoma-shukkin-') === 0 && k !== CACHE_VERSION).map((k) => caches.delete(k)))
         )
     );
     self.clients.claim();

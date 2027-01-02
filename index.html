@@ -3731,7 +3731,17 @@ function applyDiaData(d){
    「2026-09-04」のような日付を使う。ダイヤ改正の翌日には必ず新しくなる。 */
 function cacheDay(){ return toISO(new Date()); }
 
+/* ダイヤのデータとして使える形か。中身の無い返事で、正しい控えを消さないため（2027-01-02） */
+function diaShapeOk(d){ return !!(d && d.dials && typeof d.dials==='object' && Object.keys(d.dials).length); }
+/* p を ms だけ待つ。間に合わなければ null。p はそのまま続き、あとで届いた分は控えに入る（2027-01-02）。
+   電波はあるのに返事が来ない所で、番号も時刻も出ないまま待ち続けていたため。控えがある時は短く、無い時は長く待つ */
+const WAIT_CACHED=4000, WAIT_FIRST=20000;
+function waitFor(p, ms){
+  return Promise.race([p, new Promise(function(r){ setTimeout(function(){ r(null); }, ms); })]);
+}
+
 async function loadDiaData(){
+  let have=false;   // いま使える控えがあるか
   /* まず「いま必要な改正」の控えだけを読む。
      改正前の控えは別の置き場にあるので、ここでは読まれない。
      古いダイヤを一瞬でも正しいものとして出さないため。 */
@@ -3739,7 +3749,7 @@ async function loadDiaData(){
     const cached = localStorage.getItem(diaCacheKey());
     if(cached){
       const d = JSON.parse(cached);
-      if(diaDataIsCurrent(d)) applyDiaData(d);
+      if(diaShapeOk(d) && diaDataIsCurrent(d)){ applyDiaData(d); have=true; }
     }
   }catch(e){}
 
@@ -3747,16 +3757,18 @@ async function loadDiaData(){
      必ず新しいものを受け取る。 */
   try{
     const url = diaJsonUrl() + '?rev=' + (wantRevision() || 'base') + '&v=' + cacheDay();
-    const res = await fetch(url, {cache:'no-store'});
-    if(res.ok){
-      const d = await res.json();
-      if(diaDataIsCurrent(d)){
-        applyDiaData(d);
-        try{ localStorage.setItem(diaCacheKey(), JSON.stringify(d)); }catch(e){}
-        diaLoadWarn(false);
-        return true;
-      }
-      /* 改正日が合わないものは、正しいデータとして扱わない */
+    const d = await waitFor((async function(){
+      const res = await fetch(url, {cache:'no-store'});
+      if(!res.ok) return null;
+      const j = await res.json();
+      if(!diaShapeOk(j) || !diaDataIsCurrent(j)) return null;   // 改正日が合わないもの・中身の無いものは、正しいデータとして扱わない
+      try{ localStorage.setItem(diaCacheKey(), JSON.stringify(j)); }catch(e){}
+      return j;
+    })().catch(function(){ return null; }), have ? WAIT_CACHED : WAIT_FIRST);
+    if(d){
+      applyDiaData(d);
+      diaLoadWarn(false);
+      return true;
     }
   }catch(e){}
 
@@ -3848,21 +3860,22 @@ let CUR_DIA = null;                     // いま選ばれているダイヤ
 
 /* 5本まとめて読み込む。1本ずつ控えも取るので、次からは圏外でも開ける。 */
 async function loadAllDias(){
-  for(const d of ALL_DIAS){
+  /* 5本を同時に読む。返事が来ない所では控えで先に進む（2027-01-02。前は1本ずつ順番に、来るまで待っていた） */
+  await Promise.all(ALL_DIAS.map(function(d){
     const key = 'ikoma-dia-' + d.code;
     try{
       const c = localStorage.getItem(key);
-      if(c){ const j = JSON.parse(c); if(otherDiaOk(d.code, j)) ALL_DB[d.code] = j; }
+      if(c){ const j = JSON.parse(c); if(diaShapeOk(j) && otherDiaOk(d.code, j)) ALL_DB[d.code] = j; }
     }catch(e){}
-    try{
+    return waitFor((async function(){
       const res = await fetch(otherDiaUrl(d.code, d.url) + '?v=' + cacheDay());
-      if(res.ok){
-        const j = await res.json();
-        ALL_DB[d.code] = j;
-        try{ localStorage.setItem(key, JSON.stringify(j)); }catch(e){}
-      }
-    }catch(e){}
-  }
+      if(!res.ok) return;
+      const j = await res.json();
+      if(!diaShapeOk(j)) return;
+      ALL_DB[d.code] = j;
+      try{ localStorage.setItem(key, JSON.stringify(j)); }catch(e){}
+    })().catch(function(){}), ALL_DB[d.code] ? WAIT_CACHED : WAIT_FIRST);
+  }));
   return Object.keys(ALL_DB).length > 0;
 }
 
@@ -4592,17 +4605,20 @@ function rvLoad(){
   });
   if(rvFetched){ rvBuild(); return; }
   rvFetched = true;
+  let got=0;   // 読めた数。全部読めなければ、次に開いた時にまた読む（2027-01-02）
   Promise.all(ALL_DIAS.map(function(d){
     return fetch('../'+d.repo+'/trips-'+d.code+'.json?v='+cacheDay(), {cache:'no-store'})
       .then(function(r){ return r.ok ? r.json() : null; })
       .then(function(j){
         if(!j || !j.dials) return;
+        got++;
         RV_TRIPS[d.code]=j;
         if(!IS_MULTI && d.code!=='ikoma') NAV_OTHER[d.code]=j;
         const k=rvCacheKey(d.code);
         if(k) try{ localStorage.setItem(k, JSON.stringify(j)); }catch(e){}
       }).catch(function(){});
   })).then(function(){
+    if(got<ALL_DIAS.length) rvFetched=false;
     const m=document.getElementById('rvModal');
     if(m && m.classList.contains('active')) rvBuild();
   });
@@ -5912,10 +5928,19 @@ function nextWorkDay(from){
     if(dial===null) return null;                 // 番号が分からなければ出せない
     const dt=dayType(d);
     // その日に別のダイヤで出ると登録してあれば、それを優先する
-    if(rec && rec.adds && rec.adds.length){
-      const s0=otAddSlot(rec.adds[0], d);
-      if(s0) return {date:new Date(d), dial:(rec.adds[0].code===OT_RINJI?'臨時':rec.adds[0].dial+(rec.adds[0].v||'')), slot:s0};
+    /* 何本か乗る日は、いちばん早く始まるもの（2027-01-02。前は付いたダイヤの1つ目だけを見ていて、先に本来のダイヤがある日も飛ばしていた） */
+    const real=rcRealList(rec, d);
+    if(real){
+      const fst=real.map(function(x){ return {x:x, g:x.slot ? rcSegs(x.slot, x.part) : []}; }).filter(function(z){ return z.g.length; })
+        .sort(function(a,b){ return rcMin(a.g[0].s)-rcMin(b.g[0].s); })[0];
+      if(fst){
+        const x=fst.x, ws=String(x.slot.w||'').split('/');
+        const half=fst.g.length===1 && String(x.slot.o).includes('/');
+        return {date:new Date(d), dial:(x.code===OT_RINJI ? '臨時' : ((x.code && x.code!=='ikoma') ? otDiaName(x.code) : '')+x.dial+(x.v||'')),
+                slot:half ? Object.assign({}, x.slot, {o:fst.g[0].s+'〜'+fst.g[0].e, w:(ws[x.part==='second'?1:0]||'').trim()}) : x.slot};
+      }
     }
+    if(otBaseUndecided(d) && !isHol(d)) return {date:new Date(d), dial:dial, slot:{o:'時刻は当日決まります', w:''}};   // 奈良学園の日も出勤の日
     const r=DB[dial];
     const slot=(r&&r[dt])?r[dt]:null;
     if(slot && String(slot.o)!=='—') return {date:new Date(d), dial:dial, slot:otOwnSlot(rec, slot)};
@@ -6383,7 +6408,7 @@ const MEMOIMG_DATE_KEY='ikoma-memoimgs-date';
 const MEMOIMG_DIAL_KEY='ikoma-memoimgs-dial';
 function loadImgs(key){ try{ return JSON.parse(localStorage.getItem(key)||'{}'); }catch(e){ return {}; } }
 function saveImgs(key,obj){
-  try{ localStorage.setItem(key,JSON.stringify(obj)); return true; }
+  try{ localStorage.setItem(key,JSON.stringify(obj)); setTimeout(rcRefreshOpen, 0); return true; }   // カレンダーのメモの印も合わせ直す
   catch(e){ showToast('⚠️ 画像を保存できませんでした（容量がいっぱいかもしれません）'); return false; }
 }
 function getDateImgs(iso){ return loadImgs(MEMOIMG_DATE_KEY)[iso]||[]; }
@@ -6519,7 +6544,7 @@ function loadMemos(key){
   try{ return JSON.parse(localStorage.getItem(key)||'{}'); }catch(e){ return {}; }
 }
 function saveMemos(key,obj){
-  try{ localStorage.setItem(key,JSON.stringify(obj)); return true; }
+  try{ localStorage.setItem(key,JSON.stringify(obj)); setTimeout(rcRefreshOpen, 0); return true; }   // カレンダーのメモの印も合わせ直す
   catch(e){ showToast('⚠️ メモを保存できませんでした'); return false; }
 }
 function getDateMemo(iso){ return loadMemos(MEMO_DATE_KEY)[iso]||''; }
@@ -7012,7 +7037,7 @@ const PUSH_BAR_KEY  = 'ikoma-push-bar';     // どの版のときに帯を閉じ
 const PUSH_FAIL_KEY = 'ikoma-push-fail';    // 預け直しに続けて失敗した回数
 /* 案内を出し分けるための版。sw.js の版と合わせて上げる。
    これが変わると「更新された」とみなして、もう一度だけ案内を出す。 */
-const APP_VERSION   = 'v232';
+const APP_VERSION   = 'v233';
 const PUSH_SYNC_KEY = 'ikoma-push-synced';  // 最後に預け直した日
 
 /* 宛先をサーバーに預ける（すでにあれば上書き） */
@@ -7052,7 +7077,7 @@ async function deletePushToken(){
   try{
     const res = await fetch(url, { method: 'DELETE' });
     return res.ok;
-  }catch(e){ return false; }
+  }catch(e){ return null; }   // null＝通信できなかった
 }
 
 async function setupPush(){
@@ -7218,7 +7243,9 @@ function pushBarClose(ev){
 /* 受け取りをやめる */
 async function stopPush(){
   if(!confirm('通知を受け取らないようにしますか？')) return;
-  await deletePushToken();
+  if(await deletePushToken()===null){   // 圏外で止めると、登録だけ残って届き続けていた（2027-01-02）
+    showToast('通信できず、止められませんでした。電波のある所でもう一度押してください'); return;
+  }
   try{
     localStorage.removeItem(PUSH_ON_KEY);
     localStorage.removeItem(PUSH_SYNC_KEY);
@@ -7372,9 +7399,11 @@ async function cleanupStaleWorkers(){
       const path = new URL(r.scope).pathname;
       // このアプリの区画（と、その中の通知用の区画）だけ残す
       if(path === keep || path.indexOf(keep + 'firebase-cloud-messaging') === 0) continue;
-      // 他のダイヤのアプリは触らない
-      if(/^\/shukkin-search(-ikoma|-ba|-c|-yobi)?\/$/.test(path)) continue;
-      if(/^\/shukkin-search(-ikoma|-ba|-c|-yobi)?\/firebase-cloud-messaging/.test(path)) continue;
+      // 検索くん以外のアプリ（ほんやくくん など）は触らない。同じ住所なので、ここに一緒に出てくる（2027-01-02）
+      if(!/^\/shukkin-search/.test(path)) continue;
+      // 他のダイヤのアプリは触らない（スペシャルの -all が抜けていて、ほかのアプリを開くたびに外れていた。2027-01-02）
+      if(/^\/shukkin-search(-ikoma|-ba|-c|-yobi|-all)?\/$/.test(path)) continue;
+      if(/^\/shukkin-search(-ikoma|-ba|-c|-yobi|-all)?\/firebase-cloud-messaging/.test(path)) continue;
       await r.unregister();
     }
   }catch(e){ /* 片付けに失敗しても動作には影響しない */ }
@@ -7824,12 +7853,16 @@ function hoFromRecv(o){
 function hoCount(o){
   const js=function(k, d){ try{ return JSON.parse(o[k]||d); }catch(e){ return JSON.parse(d); } };
   const n=function(x){ return Array.isArray(x) ? x.length : Object.keys(x||{}).filter(function(k){ return x[k]!=='' && x[k]!=null; }).length; };
+  /* 番号は {dial, iso} の形で覚えているので、今日の番号に直して出す（2027-01-02。前は中の文字がそのまま出ていた） */
+  let dn='';
+  try{ const q=JSON.parse(o['my-dial']||'null');
+    if(q && q.dial && q.iso){ const t=dutyDate(); t.setHours(0,0,0,0); dn=((q.dial-1+Math.round((t-new Date(q.iso+'T00:00:00'))/86400000))%CUR_MAX+CUR_MAX)%CUR_MAX+1; } }catch(e){}
   return { ot:n(js('overtime','{}')), md:n(js('memos-date','{}')), ml:n(js('memos-dial','{}')), cal:n(js('saved-cals','[]')),
-           lv:!!o['leave-base'], dial:o['my-dial']||'' };
+           lv:!!o['leave-base'], dial:dn };
 }
 function hoSumText(c){
   return '時間外・年休の記録 '+c.ot+'件／日付メモ '+c.md+'件／番号メモ '+c.ml+'件'+(c.cal ? '／保存したカレンダー '+c.cal+'件' : '')
-    +(c.lv ? '／年休の残り' : '')+(c.dial ? '／自分のダイヤ番号（'+escapeHtml(c.dial)+'番）' : '')+'／表示の設定など';
+    +(c.lv ? '／年休の残り' : '')+(c.dial ? '／自分のダイヤ番号（今日は '+escapeHtml(String(c.dial))+'番）' : '')+'／表示の設定など';
 }
 function hoImgCount(){
   let n=0;
@@ -7947,14 +7980,19 @@ async function hoRecvText(t){
 }
 function hoApply(){
   const o=_hoGot; if(!o) return;
+  const old={};   // 途中で入らなくなった時に、元へ戻すため（2027-01-02）
   try{
     /* 送られてきた物だけを置き換える（カレンダーを外して送った時は、新しい機種のカレンダーはそのまま。メモの写真など送らない物もそのまま） */
     Object.keys(o).forEach(function(s){
-      if(HO_SKIP.some(function(p){ return s.indexOf(p)===0; })) return;
-      localStorage.setItem(HO_PRE+s, String(o[s]));
+      if(s!=='saved-cals' && HO_SKIP.some(function(p){ return s.indexOf(p)===0; })) return;   // はじめの版の文に入っていたカレンダーは受け取る
+      if(typeof o[s]!=='string') return;
+      old[s]=localStorage.getItem(HO_PRE+s);
+      localStorage.setItem(HO_PRE+s, o[s]);
     });
   }catch(e){
-    document.getElementById('hoRes').innerHTML='<div class="ho-ng">入れる途中でうまくいきませんでした（スマホの空きが足りないかもしれません）。</div>';
+    Object.keys(old).forEach(function(s){ try{ if(old[s]===null) localStorage.removeItem(HO_PRE+s); }catch(x){} });
+    Object.keys(old).forEach(function(s){ try{ if(old[s]!==null) localStorage.setItem(HO_PRE+s, old[s]); }catch(x){} });
+    document.getElementById('hoRes').innerHTML='<div class="ho-ng">入れる途中でうまくいきませんでした（スマホの空きが足りないかもしれません）。この機種の中身は、元のままにしてあります。</div>';
     return;
   }
   document.getElementById('hoRes').innerHTML='<div class="ho-ok">✅ 受け取りました。アプリを開き直します…</div>';
@@ -8043,7 +8081,9 @@ function xtUrlParam(name){
   var m=(location.search+location.hash).match(re);
   return m ? m[1] : '';
 }
-function otLoad(){ if(XT_VIEW) return XT_VIEW.recs; try{ return JSON.parse(localStorage.getItem(OT_KEY)||'{}'); }catch(e){ return {}; } }
+function otLoad(){ if(XT_VIEW) return XT_VIEW.recs;
+  if('ikoma'==='all') return {};   // スペシャルは時間外を持たない。ボタンが残っていた頃に入った記録が、別のダイヤの番号に重なるのを防ぐ（2027-01-02）
+  try{ return JSON.parse(localStorage.getItem(OT_KEY)||'{}'); }catch(e){ return {}; } }
 function otSave(o){ if(XT_VIEW) return false; try{ localStorage.setItem(OT_KEY,JSON.stringify(o)); return true; }catch(e){ return false; } }
 
 /* "9:37" → 577分。"2:41/5:55" のような分割は合計。取れなければ0。 */
@@ -8343,6 +8383,10 @@ function otCalc(date, base, adds, forceKyu, basePick){
     if(formLab.length) return {ok:true, kind:'公休出勤', baseDial:baseDial, baseLabel:'公休',
             rows:rows, ot:Math.max(0,Math.round(addEval)),
             how:formLab.join('・')+' は出退勤表の労働時間で計算しました'+sbHow};
+    /* 2本以上で、勤務ごとに採用したほうが違う日（計算は1本ずつ多いほうを足す）。合計どうしを比べた説明だと数字が合わない（2027-01-02） */
+    if(rows.length>1 && Math.abs(addEval-Math.max(addLabor, addHeld*0.8))>0.5) return {ok:true, kind:'公休出勤', baseDial:baseDial, baseLabel:'公休',
+            rows:rows, ot:Math.max(0,Math.round(addEval)),
+            how:'勤務ごとに、労働と 拘束×0.8 の多いほうを採用して足しました'+sbHow};
     return {ok:true, kind:'公休出勤', baseDial:baseDial, baseLabel:'公休',
             rows:rows, ot:Math.max(0,Math.round(addEval)),
             how:'労働 '+otFmt(addLabor)+' と 拘束 '+otFmt(addHeld)+'×0.8（'
@@ -8613,10 +8657,11 @@ let OTHER_DB = {};          // code をキーに、読み込んだデータ
 const OTHER_KEY = 'ikoma-other-dias';   // 圏外用の控え
 
 /* 他のダイヤを読む。自分のダイヤは手元のものを使う。 */
-let _otherLoading=false, _otherDone=false;
+let _otherLoading=false, _otherDone=false, _otherMiss=false;   // _otherMiss：読めなかったダイヤがある（2027-01-02）
 async function loadOtherDias(){
-  if(_otherLoading || _otherDone) return;   // 二重に読まない
+  if(_otherLoading || (_otherDone && !_otherMiss)) return;   // 二重に読まない。読めなかった分があれば、また読みに行く
   _otherLoading=true;
+  let miss=false;
   // まず控えから読んで、すぐ使えるようにする
   try{
     const saved=JSON.parse(localStorage.getItem(OTHER_KEY)||'null');
@@ -8630,10 +8675,10 @@ async function loadOtherDias(){
     if(d.code==='ikoma') continue;
     try{
       const r=await fetch(otherDiaUrl(d.code, d.url)+'?v='+cacheDay());
-      if(!r.ok) continue;
+      if(!r.ok){ miss=true; continue; }
       const j=await r.json();
-      if(j && j.dials) OTHER_DB[d.code]=j;
-    }catch(e){}
+      if(j && j.dials) OTHER_DB[d.code]=j; else miss=true;
+    }catch(e){ miss=true; }
   }
   // 圏外でも選べるよう控えておく（自分のぶんは手元にあるので省く）
   try{
@@ -8641,7 +8686,7 @@ async function loadOtherDias(){
     for(const k in OTHER_DB){ if(k!=='ikoma') save[k]=OTHER_DB[k]; }
     localStorage.setItem(OTHER_KEY, JSON.stringify(save));
   }catch(e){}
-  _otherLoading=false; _otherDone=true;
+  _otherLoading=false; _otherDone=true; _otherMiss=miss;
   /* 他のダイヤの代走は、読み終わるまで時刻が分からない。
      カレンダーが開いていれば描き直す。カレンダーには入力欄が無いので作り直してよい。 */
   const rcm=document.getElementById('resCalModal');
@@ -8656,7 +8701,18 @@ async function loadOtherDias(){
     const typing = a && a.classList && a.classList.contains('ot-dial');
     if(!typing) otRenderAdds();
   }
+  /* ふりかえりの拘束・警告も、他のダイヤの時刻が分かってから数え直す（2027-01-02）。入力中は触らない */
+  const ml=document.getElementById('memoListModal');
+  if(ml && ml.classList.contains('active') && !/^(INPUT|TEXTAREA)$/.test((document.activeElement||{}).tagName||'')) renderRevPane();
 }
+/* 圏外で開いて読めなかった分は、電波が戻った時・アプリに戻ってきた時に読み直す（2027-01-02。前は開き直すまで欠けたまま） */
+function retryMissed(){
+  if(navigator.onLine===false || !_navBooted) return;
+  if(_otherMiss) loadOtherDias();
+  if(!NAV) loadNav();
+}
+window.addEventListener('online', retryMissed);
+document.addEventListener('visibilitychange', function(){ if(!document.hidden) retryMissed(); });
 
 /* 見出しの「◯年◯月◯日改正 ／ 1〜◯番」を、読み込んだデータから出す。
    以前は決め打ちの文字列だったため、ダイヤ改正をしても古い日付のままで、
@@ -8700,7 +8756,8 @@ function otRinjiParse(v){
   if(!m) return null;
   const s=parseInt(m[1],10)*60+parseInt(m[2],10);
   let e=parseInt(m[3],10)*60+parseInt(m[4],10);
-  if(e<=s) e+=24*60;            // 日付をまたぐ（23:30〜0:30 など）
+  if(e===s) return null;        // 始まりと終わりが同じ＝入れ間違い。24時間の勤務にしない（2027-01-02）
+  if(e<s) e+=24*60;             // 日付をまたぐ（23:30〜0:30 など）
   return {s:s, e:e};
 }
 /* 呼び名。ふつうは「31番」、臨時は「臨時」 */
@@ -8776,9 +8833,19 @@ function otTripsFor(code, dial, date, v){
   const vs = ent.vars || [{label:'ふだんの日', list:ent.list}].concat(ent.alt ? [{label:ent.alt.label, list:ent.alt.list}] : []);
   let vi = v ? vs.findIndex(function(z){ return z.label===v; }) : -1;
   if(vi<0){
-    const sv = navStoreGet(navAltKey(toISO(date)), null);
+    const labsOf=function(a){ return a.map(function(z,i){ return z.label || ('形'+(i+1)); }); };
+    const labs=labsOf(vs), sv = navStoreGet(navAltKey(toISO(date)), null);
     let sel = (sv===true) ? 1 : (typeof sv==='number' ? sv : 0);
-    if(sv===null && vs.length>1) sel = univPick(vs.map(function(z,i){ return z.label || ('形'+(i+1)); }), date);
+    if(vs.length<2) sel=0;
+    else if(sv===null) sel = univPick(labs, date);
+    else{
+      /* 覚えている形は本来のダイヤで選んだもの。付いたダイヤは、同じ名前の形があればそれ、無ければ休みに合わせて選ぶ（2027-01-02。ダイヤ内容と同じ） */
+      const bd=otBaseDial(date), be=(bd!==null && NAV.dials[bd]) ? NAV.dials[bd][dayType(date)] : null;
+      const bl=be ? (be.vars ? labsOf(be.vars) : be.alt ? ['ふだんの日', be.alt.label] : []) : [];
+      if(!(code==='ikoma' && String(bd)===String(parseInt(dial,10))) && bl.length>1){
+        const i=labs.indexOf(bl[sel]); sel = i>=0 ? i : univPick(labs, date);
+      }
+    }
     vi = (sel<vs.length) ? sel : 0;
   }
   const use = vs[vi];
@@ -9501,7 +9568,9 @@ function otPreview(){
     ? ((parseInt(document.getElementById('otH').value)||0)*60
       +(parseInt(document.getElementById('otM').value)||0))
     : r.ot;
-  const tot = limitTotals(otPeriodStart(iso), iso, willMin||0);
+  /* 拘束も、いま入れている形で数える（2027-01-02。前は保存した後でないと入らなかった） */
+  const hyp=Object.assign({}, otLoad()); hyp[iso]={base:(bs?bSel:'none'), adds:adds, basePick:bpr, dayKind:otKind, min:willMin||0};
+  const tot = limitTotals(otPeriodStart(iso), iso, willMin||0, hyp);
   let warn='';
   if(tot.ot > LIMIT_OT_MONTH){
     warn='<div class="ot-warn-box ng">⛔ この日を入れると、この期間の時間外が '
@@ -9669,7 +9738,7 @@ function lvParse(t){
 }
 /* 使った時間 → 使った日数（端数 230分＝3:50 以上で1日） */
 function lvUsedDays(u){ u=Math.max(0,u); return Math.floor(u/LV_DAY) + ((u%LV_DAY)>=230 ? 1 : 0); }
-function lvDays(remain){ return LV_GRANT - lvUsedDays(LV_FULL-remain); }
+function lvDays(remain){ return Math.max(0, LV_GRANT - lvUsedDays(LV_FULL-remain)); }   // 0日より下は出さない（2027-01-02）
 /* あと何分使うと、日数が1つ減るか */
 function lvToNext(remain){
   const u=LV_FULL-remain, k=lvUsedDays(u);
@@ -9687,7 +9756,8 @@ function lvLeaveDays(fromIso, toIso){
     const rec=(n!==null)?DB[n]:null, slot=(rec&&rec[dt])?rec[dt]:null;
     const und = !!(slot && String(slot.o)==='—');   // 時刻未定（奈良学園など）
     /* 公休の日に年休を入れても労働時間は0（引かない）。時刻未定だけ「時間不明」 */
-    out.push({iso:iso, d:d, n:n, w:slot ? otMin(slot.w) : 0, nodata:und, off:!und && (!slot || !otMin(slot.w))});
+    const nd = und || n===null;   // 番号が分からない時も「公休」ではなく「時間不明」（2027-01-02）
+    out.push({iso:iso, d:d, n:n, w:slot ? otMin(slot.w) : 0, nodata:nd, off:!nd && (!slot || !otMin(slot.w))});
   });
   return out;
 }
@@ -9737,7 +9807,7 @@ function revLeaveHtml(){
     return '<div class="lv-pool"><div class="lv-pool-t">'+title+'</div>'
       +'<div class="lv-pool-v">残り '+lvDays(remain)+'日<small>（'+lvHm(remain)+'）</small></div>'
       +(sub!=null ? sub
-        : (remain>0 ? '<div class="lv-pool-s">あと <b>'+lvHm(Math.min(lvToNext(remain),remain))+'</b> 休むと '+(lvDays(remain)-1)+'日に減ります</div>' : ''))
+        : (remain>0 && lvDays(remain)>0 ? '<div class="lv-pool-s">あと <b>'+lvHm(Math.min(lvToNext(remain),remain))+'</b> 休むと '+(lvDays(remain)-1)+'日に減ります</div>' : ''))
       +(note||'')+'</div>';
   };
   const endTxt=L.endIso.slice(0,4)+'/'+parseInt(L.endIso.slice(5,7),10)+'/'+parseInt(L.endIso.slice(8),10);
@@ -9757,7 +9827,8 @@ function revLeaveHtml(){
       (L.prev<=0 ? '<div class="lv-pool-s lv-ng">前年分を使い切りました</div>' : '')+list);
   /* 本年分は、前年分が無くなるまで減らない */
   h+=pool('本年分', L.cur,
-      eat>0 ? '<div class="lv-pool-s lv-ng">⚠ 本年分に '+lvHm(eat)+' 食い込んでいます</div>' : '',
+      (L.cur<0 ? '<div class="lv-pool-s lv-ng">⚠ 入れた年休が、残りより '+lvHm(-L.cur)+' 多くなっています</div>' : '')
+      +(eat>0 ? '<div class="lv-pool-s lv-ng">⚠ 本年分に '+lvHm(eat)+' 食い込んでいます</div>' : ''),
       eat>0 ? null : '<div class="lv-pool-s">前年分が0日になると減ります</div>');
   h+='<div class="lv-pool-s" style="margin-top:6px">'+(L.fixed ? L.base.iso.replace(/-/g,'/')+' に直した残り時間から計算' : '9/16 に前年20日・本年20日あったとして計算')+'。1日＝7:39、端数3:50以上で1日</div>';
   if(revLeaveEdit){
@@ -10066,7 +10137,7 @@ function hcPuffAt(box, x, y){
 }
 let _xtDays=[];
 function xtHM(m){ return Math.floor(m/60)+':'+String(m%60).padStart(2,'0'); }
-function xtGapMax(b){ let g=0; for(let i=1;i<b.length;i++) g=Math.max(g, b[i].s-b[i-1].e); return g; }
+function xtGapMax(b){ let g=0, e=b.length ? b[0].e : 0; for(let i=1;i<b.length;i++){ g=Math.max(g, b[i].s-e); e=Math.max(e, b[i].e); } return g; }   // e：そこまでの勤務のいちばん遅い終わり（2027-01-02）
 /* その日の勤務（代走・公出・年休の記録も入れて）。blocks は分（24時過ぎは 1461 のように数える） */
 function xtDayInfo(dt, all){
   const toB=function(segs){ return segs.map(function(z){ return {s:rcMin(z.s), e:rcMin(z.e)}; }).sort(function(a,b){ return a.s-b.s; }); };
@@ -10077,14 +10148,17 @@ function xtDayInfo(dt, all){
   if(otIsOff(st)) return {kind:'leave', rest:otIsRest(st), blocks:[], parts:[], dn:r.dn, d:dt};
   const real=rcRealList(st, dt);
   if(real){
-    let segs=[], parts=[];
+    let segs=[], parts=[], miss=false;
     real.forEach(function(x){
-      if(!x.slot) return;
-      const sg=rcSegs(x.slot, x.part);
+      const sg=x.slot ? rcSegs(x.slot, x.part) : [];
+      if(!sg.length) miss=true;
       sg.forEach(function(z){ segs.push(z); });
       const add=!!x.code;   // 自分の本来の勤務には code が無い
       parts.push({add:add, name:(add ? rlName(x) : r.dn+'番')+pn(x.part), b:toB(sg)});
     });
+    /* 他のダイヤの表がまだ読めていないなど、時刻の分からない勤務がある日。
+       前はその勤務だけ落として、空いている日のように見せていた（それだけの日は画面が止まった）。2027-01-02 */
+    if(miss) return {kind:'und', miss:true, blocks:[], parts:parts, dn:r.dn, d:dt};
     parts.sort(function(a,b){ return a.b[0].s-b.b[0].s; });   // 時刻の順
     return {kind:'work', blocks:toB(segs), parts:parts, dn:r.dn, d:dt};
   }
@@ -10210,6 +10284,9 @@ function openXt(keep){
     // ほかのダイヤ（穴のダイヤに選べる）を読む。読めていなかった選びかけ・結果は、読み終わってから描き直す
     if(!_otherDone) xtjWhenDias(function(){ if(_xtjNeed && document.getElementById('xtModal').classList.contains('active')){ _xtjNeed=false; openXt(true); } });
   }
+  /* ほかのダイヤの代走で、まだ時刻の分からない日がある時は、読み終わってから描き直す（2027-01-02） */
+  if(!_otherDone && _xtDays.some(function(x){ return x.me.miss || x.pv.miss || x.nx.miss; }))
+    xtjWhenDias(function(){ if(document.getElementById('xtModal').classList.contains('active')) openXt(true); });
   const WD=['日','月','火','水','木','金','土'];
   const md=function(d){ return (d.getMonth()+1)+'/'+d.getDate()+'（'+WD[d.getDay()]+'）'; };
   const last=_xtDays[_xtDays.length-1].d;
@@ -10371,7 +10448,7 @@ function xtLinkUrl(){
   const all=otLoad();
   const recs=Object.keys(all).sort().filter(inR).map(function(iso){
     const q=all[iso];
-    const k={work:'w', kyu:'k', leave:'l', rest:'r'}[q.dayKind||'work']||'w';
+    const k=otIsRest(q) ? 'r' : otIsLeave(q) ? 'l' : otIsKyu(q) ? 'k' : 'w';   // 前の形の記録（dayKind が無い公出）も正しく（2027-01-02）
     const b={all:'a', none:'n', first:'f', second:'s'}[q.base||'all']||'a';
     const adds=(q.adds||[]).map(function(x){
       if(x.code===OT_RINJI) return '';                       // 臨時は入れない
@@ -10649,6 +10726,8 @@ function xtjMe(x){
   if(k==='leave' && x.me.rest) return {t:'leave', html:'<b class="k no">指定公休</b>', opt:'指定公休', num:'指定公休'};   // 休む日
   if(k==='leave') return {t:'leave', html:'<b class="k no">年休</b>', opt:'年休', num:'年休'};
   if(k==='off')   return {t:'off', html:'<b class="k off">公休</b>', opt:'公休', num:'公休'};
+  if(k==='und' && x.me.miss){ const nm=x.me.parts.map(function(q){ return q.name; }).join('＋');
+    return {t:'und', html:'<b class="k num">'+nm+'</b> 時刻を確認できません', opt:nm, num:nm}; }
   if(k==='und')   return {t:'und', html:'<b class="k num">'+x.me.dn+'番</b> 時刻は当日決まる', opt:x.me.dn+'番', num:x.me.dn+'番'};
   if(k==='work'){
     const one=(x.me.parts.length===1 && !x.me.parts[0].add);
@@ -10838,6 +10917,7 @@ function xtReqHypo(o, skip){
       if(!off) base=xtKeepMix(base, q[4]||'all');
     });
     all[iso]={dayKind:off?'kyu':'work', base:base, adds:adds, min:0};
+    if(!off && base==='all' && st && st.basePick) all[iso].basePick=st.basePick;   // 途中から・途中まで乗る日は、その形のまま確かめる（2027-01-02）
   });
   return all;
 }
@@ -10894,7 +10974,8 @@ function xtReqCheck(o, i){
   // 休み・拘束（その件を抜くと起きないものだけ）
   const was=xtRestIssues(xtDayInfo(pd, bs), xtDayInfo(d, bs), xtDayInfo(nd, bs));
   xtRestIssues(xtDayInfo(pd, hy), me, xtDayInfo(nd, hy)).forEach(function(z){
-    if(was.some(function(w){ return w.k===z.k; })) return;
+    /* もともとあるものは出さない。ただし、このお願いでもっと悪くなる時は出す（2027-01-02） */
+    if(was.some(function(w){ return w.k===z.k && (z.k==='kousoku' ? z.v<=w.v : z.v>=w.v); })) return;
     if(z.k==='kousoku') msgs.push('1日の拘束が15時間を超えます（'+hm(z.v)+'）');
     if(z.k==='prev') msgs.push('前の日の'+(z.part && z.part.add ? ' '+z.part.name+' の' : '')+'退勤（'+xtHM(z.at)+'）から9時間を切ります（'+hm(z.v)+'）');
     if(z.k==='next') msgs.push('次の日の'+(z.part && z.part.add ? ' '+z.part.name+' の' : '')+'出勤（'+xtHM(z.at)+'）まで9時間を切ります（'+hm(z.v)+'）');
@@ -11222,7 +11303,7 @@ function renderOtPane(){ renderRevPane(); }
 
 /* ==== 保存したカレンダー ==== */
 function loadCalList(){ try{ return JSON.parse(localStorage.getItem(SAVED_CAL_KEY)||'[]'); }catch(e){ return []; } }
-function saveCalList(a){ try{ localStorage.setItem(SAVED_CAL_KEY, JSON.stringify(a)); }catch(e){} }
+function saveCalList(a){ try{ localStorage.setItem(SAVED_CAL_KEY, JSON.stringify(a)); return true; }catch(e){ return false; } }
 function clearRangeResults(){ const c=document.getElementById('resultsArea'); if(c) c.innerHTML=''; window._lastRows=null; }
 window.addEventListener('pageshow', function(e){ if(e.persisted){ clearRangeResults(); } }); // iOS: リロード/キャッシュ復元時に検索結果を消す(Androidと同じ挙動に)
 function icsEsc(t){ return String(t==null?'':t).replace(/\\/g,'\\\\').replace(/;/g,'\\;').replace(/,/g,'\\,').replace(/\r?\n/g,'\\n'); }
@@ -11305,7 +11386,7 @@ function saveCurrentCal(){
   const idx=list.findIndex(function(c){ return c.ym===ym; });
   const item={ id:'c'+Date.now(), savedAt:Date.now(), ym:ym, rows:rows };
   if(idx>=0) list[idx]=item; else list.push(item);
-  saveCalList(list);
+  if(!saveCalList(list)){ showToast('保存できませんでした（スマホの空きが足りないかもしれません）'); return; }   // 2027-01-02
   showToast('⭐ '+y+'年'+m+'月を'+(idx>=0 ? '保存し直しました' : '保存しました')+'！マイページからご覧下さい');
 }
 /* 保存したカレンダーの名前。月ごとに保存したものは「2026年11月」、
@@ -11793,15 +11874,18 @@ function qzLoad(cb){
   if(QZ_POOL && QZ_POOL.length){ cb(); return; }
   ALL_DIAS.forEach(function(d){
     if(RV_TRIPS[d.code]) return;
-    try{ const c=localStorage.getItem(NAV_KEY+'-'+d.code); if(c){ const j=JSON.parse(c); if(j && j.dials) RV_TRIPS[d.code]=j; } }catch(e){}
+    const k=rvCacheKey(d.code); if(!k) return;
+    try{ const c=localStorage.getItem(k); if(c){ const j=JSON.parse(c); if(j && j.dials) RV_TRIPS[d.code]=j; } }catch(e){}
   });
+  /* 前は逆引き・代走と別の名前で同じ物を控えていて、端末の容量を二重に使っていた（2027-01-02）。古い分は消す */
+  if(!IS_MULTI) ALL_DIAS.forEach(function(d){ try{ localStorage.removeItem(NAV_KEY+'-'+d.code); }catch(e){} });
   Promise.all(ALL_DIAS.map(function(d){
     return fetch('../'+d.repo+'/trips-'+d.code+'.json?v='+cacheDay(), {cache:'no-store'})
       .then(function(r){ return r.ok ? r.json() : null; })
       .then(function(j){
         if(!j || !j.dials) return;
         RV_TRIPS[d.code]=j;
-        try{ localStorage.setItem(NAV_KEY+'-'+d.code, JSON.stringify(j)); }catch(e){}
+        const k=rvCacheKey(d.code); if(k) try{ localStorage.setItem(k, JSON.stringify(j)); }catch(e){}
       }).catch(function(){});
   })).then(function(){
     QZ_POOL = qzPool();
@@ -12203,7 +12287,11 @@ function autoScrollResults(){
     // 長さに応じて時間を変える(短すぎ・長すぎを防ぐ)
     const dur=Math.min(4000,Math.max(1200,dist*1.1));
     const t0=performance.now();
+    let stop=false;   // 指やホイールで触ったら、そこで止める（2027-01-02）
+    const halt=function(){ stop=true; };
+    ['touchstart','wheel'].forEach(function(k){ window.addEventListener(k, halt, {once:true, passive:true}); });
     function step(now){
+      if(stop) return;
       const p=Math.min(1,(now-t0)/dur);
       const e=p<0.5 ? 2*p*p : 1-Math.pow(-2*p+2,2)/2;   // ゆっくり始まってゆっくり止まる
       window.scrollTo(0,startY+dist*e);
@@ -13246,6 +13334,7 @@ async function loadNav(){
     if(res.ok){
       const j=await res.json();
       if(IS_MULTI && CUR_DIA!==want) return;   // もう別のダイヤに切り替わっている
+      if(!diaShapeOk(j)) throw 0;              // 中身の無い返事で、正しい控えを消さない（2027-01-02）
       NAV=j;
       try{ localStorage.setItem(key, JSON.stringify(NAV)); }catch(e){}
     }
@@ -13289,17 +13378,18 @@ function navOtherLoad(code){
   const repo = navOtherRepo(code);
   if(!repo) return;
   _navOtherLoading[code] = true;
+  const again=function(){ setTimeout(function(){ delete _navOtherLoading[code]; }, 8000); };   // 取れなかったら、8秒あとに取り直せるように（2027-01-02）
   fetch('../'+repo+'/trips-'+code+'.json?v='+cacheDay(), {cache:'no-store'})
     .then(function(r){ return r.ok ? r.json() : null; })
     .then(function(j){
-      if(!j || !j.dials) return;
+      if(!j || !j.dials){ again(); return; }
       NAV_OTHER[code] = j;
       try{ localStorage.setItem(NAV_KEY+'-o-'+code, JSON.stringify(j)); }catch(e){}
       const m=document.getElementById('navModal');
       if(m && m.classList.contains('active')) renderNav();
       navRefreshBtn();   // 検索結果の「ダイヤ内容」ボタンも出し直す
     })
-    .catch(function(){});
+    .catch(again);
 }
 /* 他のダイヤの便1本を、自分のダイヤの略号に直した写しにする */
 function navXlate(code, src, x){
@@ -13378,11 +13468,11 @@ function stopsLoad(){
   fetch('../shukkin-search/stops/index.json?v='+cacheDay(), {cache:'no-store'})
     .then(function(r){ return r.ok ? r.json() : null; })
     .then(function(j){
-      if(!j || !j.v) return;
+      if(!j || !j.v){ _stopsIdxFetched=false; return; }   // 次に開いた時にまた読む（2027-01-02）
       STOPS_IDX={v:j.v, y:j.yomi||null};   /* y：バス停の読みがな（逆引きでひらがなで探す時に使う） */
       try{ localStorage.setItem(STOPS_IDX_KEY, JSON.stringify(STOPS_IDX)); }catch(e){}
       stopsRefresh();
-    }).catch(function(){});
+    }).catch(function(){ _stopsIdxFetched=false; });
 }
 /* その系統のデータ。手元に無い（か版が古い）時は読みに行き、届いたらダイヤ内容を出し直す */
 function stopsGetV(v){
@@ -13707,12 +13797,19 @@ function navPlan(date, dialOverride, dtOv){
     /* 代走で入れた分は、ナビからも形を選び直せる（2026-11-04 乗務員さんより）。時間外の記録も一緒に直す */
     if(pc.v && pc.ai!=null && vs.length>1) forms.push({ai:pc.ai, dial:pc.dial, v:pc.v, labels:vs.map(function(z){ return z.label; })});
     if(vi<0){
-      if(vs.length>1 && !varLabels){
-        varLabels = vs.map(function(v,i){ return v.label || ('形'+(i+1)); });
-        if(autoSel) sel = univPick(varLabels, date);   // 近大・帝大の休み
+      const labs = vs.map(function(v,i){ return v.label || ('形'+(i+1)); });
+      if(vs.length<2) vi=0;
+      else if(!varLabels){
+        varLabels = labs;
+        if(autoSel) sel = univPick(labs, date);   // 近大・帝大の休み
+        if(sel>=vs.length) sel=0;
+        vi = sel;
+      }else{
+        /* 2本目から。形の並びは番号ごとに違うので、1本目の「何番目か」をそのまま使わない（2027-01-02）。
+           自分で選んだ形と同じ名前の形があればそれ、無ければその日の休みに合わせて選ぶ */
+        const same = autoSel ? -1 : labs.indexOf(varLabels[sel]);
+        vi = same>=0 ? same : univPick(labs, date);
       }
-      if(sel>=vs.length) sel=0;
-      vi = sel;
     }
     let use = vs[vi];
     /* 14番（奈良学園）は曜日に関係なく同じ形で走る（2026-11-04 乗務員さんより）。
@@ -13935,10 +14032,10 @@ function navNextHtml(today){
       continue;
     }
     const one=(x.parts.length===1 && !x.parts[0].add);
-    const nm=one ? x.dn+'番' : x.parts.map(function(z){ return z.name; }).join('＋');
+    const nm=(one || !x.parts.length) ? x.dn+'番' : x.parts.map(function(z){ return z.name; }).join('＋');   // 時刻未定の日は parts が空
     const tm=(x.kind==='work' && x.blocks.length)
       ? '出勤 <b>'+xtHM(x.blocks[0].s)+'</b> ／ 退勤 <b>'+xtHM(x.blocks[x.blocks.length-1].e)+'</b>'
-      : '時刻は当日決まります';
+      : x.miss ? '時刻を確認してください' : '時刻は当日決まります';
     return '<div class="nav-next">'+skip
       +'<div class="nav-next-t">'+(k===1 ? '明日' : '次の勤務')+'　'+md(d)+'</div>'
       +'<div class="nav-next-d"><b>'+nm+'</b>　'+tm+'</div>'
@@ -14562,7 +14659,7 @@ function openRcDetail(iso, quiet){
 
   // 登録済みの時間外があれば、計算の内訳まで見せる
   if(otRec) html+=rcdOtHtml(otRec, dt);
-  html+=`<button class="rcd-ot" onclick="otFromDetail('${iso}')">${
+  if(!IS_MULTI) html+=`<button class="rcd-ot" onclick="otFromDetail('${iso}')">${
     otRec ? '⏱ 時間外を直す' : (und && !isHol(dt)) ? '🏫 走った形（A〜F）を入れる' : '⏱ 時間外を追加'}</button>`;
   html+=`<button class="rcd-memo" onclick="memoFromDetail('${iso}',${r.dn})">📝 ${
     (getDateMemo(iso)||getDateImgs(iso).length)?'メモを編集':'メモを追加'}</button>`;
@@ -14570,7 +14667,7 @@ function openRcDetail(iso, quiet){
   const bx=document.getElementById('rcDetailBox');
   bx.innerHTML=html;
   document.getElementById('rcDetail').classList.add('active');
-  bx.scrollTop=0;
+  if(!quiet) bx.scrollTop=0;   // 描き直しの時は、見ている所を動かさない
 }
 function closeRcDetail(){
   document.getElementById('rcDetail').classList.remove('active','peek');
@@ -14586,6 +14683,12 @@ function refreshOtButtons(){
   if(typeof navRefreshBtn==='function') navRefreshBtn();
   /* 検索結果のカードも作り直す（代走・公出の日の勤務時間の枠と印鑑） */
   refreshDayCards();
+  rcRefreshOpen();
+}
+/* 後ろに開いているカレンダー・リストも、いまの記録で描き直す（2027-01-02。マスの詳細から時間外を保存しても、月を送るまで古いままだった） */
+function rcRefreshOpen(){
+  const m=document.getElementById('resCalModal');
+  if(m && m.classList.contains('active')) renderResultCal();
 }
 
 /* カレンダーの日付詳細から、そのままメモを書く。
