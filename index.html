@@ -2804,7 +2804,7 @@ try{ if(localStorage.getItem('ikoma-theme')==='light') document.body.classList.a
     <div class="ics-q">どちらの形で入れますか？（次からはこの選択を覚えます）</div>
     <button class="ics-opt" id="icsOptCur" onclick="icsPick('cur')">
       <div class="h"><span class="ics-dot"></span>いつもの形式</div>
-      <div class="e">件名：🚌2番ダイヤ<br>中間ダイヤは前半・後半の2件／公休は「🚌5番ダイヤ（公休）」</div>
+      <div class="e">件名：🚌2番ダイヤ<br>中間ダイヤは前半・後半の2件／公休は「🚌5番ダイヤ（公休）」<br>代走・振替・公出・年休も、記録したとおりに入ります。</div>
     </button>
     <button class="ics-opt" id="icsOptList" onclick="icsPick('list')">
       <div class="h"><span class="ics-dot"></span>リスト形式（件名に時刻）</div>
@@ -3436,8 +3436,8 @@ try{ if(localStorage.getItem('ikoma-theme')==='light') document.body.classList.a
           <div class="bk-cases">
             <div class="bk-case"><div class="bk-ct">自分のダイヤが減便になった<br><small>育西・近大・帝大が休みで走らない便がある日も</small></div>
               <div class="bk-cd">本来のダイヤは？<b>「便を選ぶ」</b> → 乗らない便の✓を外す<br>（後ろを全部やめる時は、最後に乗る便の<b>「ここまで↑」</b>）<br><small>真ん中の便なら、出退勤も労働時間もそのまま。途中で終わる・途中から乗る時は、乗った分で計算します。付けるダイヤが無くても保存できます</small></div></div>
-            <div class="bk-case"><div class="bk-ct">番号の無い仕事（臨時・シャトル・1便だけ）</div>
-              <div class="bk-cd">付けるダイヤで<b>「臨時＆シャトル等」</b> → 始まりと終わりの時刻</div></div>
+            <div class="bk-case"><div class="bk-ct">番号の無い仕事（臨時・予備バー・1便だけ）</div>
+              <div class="bk-cd">付けるダイヤで<b>「臨時or予備バー」</b> → 始まりと終わりの時刻</div></div>
           </div>
         </section>
 
@@ -3498,7 +3498,7 @@ try{ if(localStorage.getItem('ikoma-theme')==='light') document.body.classList.a
             <li><b>「📅 カレンダーアプリに一括保存」</b>を押す</li>
             <li>ダウンロードされた<b>「勤務カレンダー.ics」</b>を開いて追加</li>
           </ol>
-          <div class="bk-pt">💡 出勤1時間前のお知らせ付き。公休の日も番号入りで入ります。</div>
+          <div class="bk-pt">💡 出勤1時間前のお知らせ付き。公休の日も番号入りで入ります。代走・公出・年休なども、記録したとおりに入ります。</div>
           <div class="bk-pt">💡 追加したあとのファイルは消して大丈夫です。</div>
         </section>
 
@@ -7037,7 +7037,7 @@ const PUSH_BAR_KEY  = 'ikoma-push-bar';     // どの版のときに帯を閉じ
 const PUSH_FAIL_KEY = 'ikoma-push-fail';    // 預け直しに続けて失敗した回数
 /* 案内を出し分けるための版。sw.js の版と合わせて上げる。
    これが変わると「更新された」とみなして、もう一度だけ案内を出す。 */
-const APP_VERSION   = 'v233';
+const APP_VERSION   = 'v234';
 const PUSH_SYNC_KEY = 'ikoma-push-synced';  // 最後に預け直した日
 
 /* 宛先をサーバーに預ける（すでにあれば上書き） */
@@ -8747,6 +8747,7 @@ function renderDiaInfo(){
 }
 
 /* ==== 臨時＆シャトル等（2026-10-28） ====
+   画面の選択肢の名前は、2027-01-03 に「臨時or予備バー」へ変えた（つとむーんTさんより）。中身・計算は同じ
    近大の農学祭のピストンなど、ダイヤ番号の無い仕事。時間外の「付いたダイヤ」で選べる。
    番号の代わりに、dial に "10:25-16:35" の形で始まりと終わりの時刻を入れる。
    労働時間は分からないので、計算は拘束時間×0.8（otCalc を見る） */
@@ -9315,7 +9316,7 @@ function otRenderAdds(){
       .map(function(d){
         return '<option value="'+d.code+'"'+(code===d.code?' selected':'')+'>'+d.name+'</option>';
       }).join('')
-      + '<option value="'+OT_RINJI+'"'+(code===OT_RINJI?' selected':'')+'>臨時＆シャトル等</option>';
+      + '<option value="'+OT_RINJI+'"'+(code===OT_RINJI?' selected':'')+'>臨時or予備バー</option>';
     /* 臨時は番号が無いので、始まりと終わりの時刻を入れる */
     if(code===OT_RINJI){
       const tm=String(r.dial||'').split('-');
@@ -10401,7 +10402,8 @@ function xtDecodeView(code){
    そこで「=」を使わず、短く書く：?xt.2.<最初の日の番号>.<最初の日 YYMMDD>.<日数>.<記録>.<希望の日>.<希望の札>
    ・日は「最初の日の前の日」を0として36進の1文字（0〜z）
    ・記録＝ 日＋種類(w勤務/k公休/l年休/r指定公休で休み)＋本来(a/n/f/s)＋付いたもの（_ で区切る）。記録どうしは - で区切る
-   ・付いたもの＝ [ほかのダイヤの印 G学園前Ａ/Cダイヤ/Y予備/B北大和Ｂ/I生駒]番号＋part(a/f/s)＋[形 A〜F]。臨時は入れない
+   ・付いたもの＝ [ほかのダイヤの印 G学園前Ａ/Cダイヤ/Y予備/B北大和Ｂ/I生駒]番号＋part(a/f/s)＋[形 A〜F]
+     臨時・事務所待機は R＋始まり4けた＋終わり4けた＋[w 事務所待機]（例 R10251235）。2027-01-03 つとむーんTさんと決めた。前は入れておらず、助役さんには空きに見えていた
    ・希望の日＝ 日の1文字を並べる。希望の札＝ 日の1文字＋番号＋part を - で区切る
    返事は ?xtok.2.<最初の日の番号>.<最初の日 YYMMDD>.<日の1文字＋番号＋part を - で区切る>
    使う字は英数字と . - _ だけ。起動のいちばん初めにも呼ばれるので、ここの関数では let/const の外の値を使わない */
@@ -10422,6 +10424,8 @@ function xtDecodeV2(code){
     if(r.length<3) return;
     var iso=xtOffIso(fromIso, parseInt(r[0],36)-1);
     var adds=r.slice(3).split('_').filter(Boolean).map(function(a){
+      var rj=a.match(/^R(\d\d)(\d\d)(\d\d)(\d\d)(w)?$/);
+      if(rj) return {dial:rj[1]+':'+rj[2]+'-'+rj[3]+':'+rj[4], part:'all', code:'rinji', wait:rj[5] ? 1 : undefined};
       var m=a.match(/^([GCYBI])?(\d+)([afs])([A-F])?$/); if(!m) return null;
       return {dial:parseInt(m[2],10), part:P[m[3]], code:(m[1] ? CL[m[1]] : 'ikoma'), v:m[4]||undefined};
     }).filter(Boolean);
@@ -10451,7 +10455,10 @@ function xtLinkUrl(){
     const k=otIsRest(q) ? 'r' : otIsLeave(q) ? 'l' : otIsKyu(q) ? 'k' : 'w';   // 前の形の記録（dayKind が無い公出）も正しく（2027-01-02）
     const b={all:'a', none:'n', first:'f', second:'s'}[q.base||'all']||'a';
     const adds=(q.adds||[]).map(function(x){
-      if(x.code===OT_RINJI) return '';                       // 臨時は入れない
+      if(x.code===OT_RINJI){                                 // 臨時・事務所待機は時刻で（2027-01-03）
+        const t=otRinjiParse(x.dial) ? String(x.dial).match(/\d+/g) : null;
+        return t ? 'R'+t.map(function(z){ return z.padStart(2,'0'); }).join('')+(x.wait?'w':'') : '';
+      }
       const own=(!x.code || x.code==='ikoma');
       if(!own && !CL[x.code]) return '';
       const n=parseInt(x.dial,10); if(!(n>0)) return '';
@@ -11318,7 +11325,55 @@ function exportCalendarICS(rows){
   if(!rows||!rows.length){ showToast('データがありません'); return; }
   const stamp=new Date().toISOString().replace(/[-:]/g,'').split('.')[0]+'Z';
   let ev='', count=0;
+  const recs=otLoad();
+  const pad=n=>String(n).padStart(2,'0');
+  const uid=k=>'UID:sk-'+k+'-'+Date.now()+Math.random().toString(36).slice(2,6)+'@shukkin\r\n';
+  /* 終日の予定（休み・時刻の分からない日）。通知は付けない */
+  const allDay=(r, sum, desc)=>{
+    const d0=new Date(r.iso+'T00:00:00'), d1=new Date(r.iso+'T00:00:00'); d1.setDate(d1.getDate()+1);
+    const ymd=d=>`${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}`;
+    ev+='BEGIN:VEVENT\r\n'+uid(r.iso+'-'+r.dn+'-day')
+      +'DTSTAMP:'+stamp+'\r\nDTSTART;VALUE=DATE:'+ymd(d0)+'\r\nDTEND;VALUE=DATE:'+ymd(d1)+'\r\n'
+      +'SUMMARY:'+icsEsc(sum)+'\r\nDESCRIPTION:'+icsEsc(desc)+'\r\nTRANSP:TRANSPARENT\r\nEND:VEVENT\r\n';
+    count++;
+  };
+  /* 年休・指定公休・代走・公出・振替などの記録がある日は、その通りに入れる（2027-01-03 つとむーんTさんと決めた。
+     前は記録を見ておらず、年休の日にも本来の勤務と「まもなく出勤」の通知が入っていた）。入れたら true */
+  const byRec=(r)=>{
+    const rec=recs[r.iso];
+    if(!rec) return false;
+    const d=new Date(r.iso+'T00:00:00');
+    if(otIsOff(rec)){
+      const w=otIsLeave(rec) ? '年休' : '指定公休';
+      allDay(r, '🚌'+r.dn+'番ダイヤ（'+w+'）', w);
+      return true;
+    }
+    const real=rcRealList(rec, d);
+    if(!real){
+      if(!otIsKyu(rec) || !(rec.min>0)) return false;
+      const w=otIsShiteiKyu(r.iso, rec) ? '指定公出' : '公出';      // 番号を入れず、時間だけ入れた公出
+      allDay(r, '🚌'+r.dn+'番ダイヤ（'+w+'）', w+'\n時刻は入っていません');
+      return true;
+    }
+    const L=rcdList(r.iso, r, rec, real, d);
+    let prevE=null;
+    L.list.forEach((x,bi)=>{
+      const tags=[x.part, x.cut, (x.own || (x.rj && !L.kyu)) ? '' : L.word].filter(Boolean).join('・');
+      const sum='🚌'+x.name+(x.rj?'':'ダイヤ')+(tags?'('+tags+')':'');
+      if(!x.s){ allDay(r, sum, '時刻を確認してください'); return; }
+      /* 通知は出勤の1時間前。前の勤務の途中に鳴ってしまう時は付けない（続けて乗る日） */
+      const al=(prevE===null || rcMin(x.s)-60>=prevE)
+        ? 'BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT60M\r\nDESCRIPTION:'+icsEsc('まもなく出勤 '+sum)+'\r\nEND:VALARM\r\n' : '';
+      prevE=Math.max(prevE===null?0:prevE, rcMin(x.e));
+      ev+='BEGIN:VEVENT\r\n'+uid(r.iso+'-'+r.dn+'-r'+bi)
+        +'DTSTAMP:'+stamp+'\r\nDTSTART:'+icsDT(r.iso,x.s)+'\r\nDTEND:'+icsDT(r.iso,x.e)+'\r\nSUMMARY:'+icsEsc(sum)
+        +'\r\nDESCRIPTION:'+icsEsc('労働時間 '+(x.w||'-')+(x.n?'\n'+x.n:''))+'\r\n'+al+'END:VEVENT\r\n';
+      count++;
+    });
+    return true;
+  };
   rows.forEach(r=>{
+    if(byRec(r)) return;
     const slot=r.slot;
     // 公休の日も番号入りで終日予定として登録する(このダイヤ番号は公休=DBに勤務が無い)
     if((!slot || !slot.o) && r.dn>=1 && r.dn<=CUR_MAX){
@@ -11411,7 +11466,7 @@ function deleteSavedCal(id){
   renderMemoList();
 }
 /* 一括保存は、先に形をえらぶ（2026-11-23）。選んだ形は次から覚えておく。
-   いつもの形式＝これまでと同じ。リスト形式＝件名に時刻（アプリの「リスト」と同じ書き方） */
+   いつもの形式＝勤務1つにつき予定1件（2027-01-03 から代走・年休などの記録も反映）。リスト形式＝件名に時刻（アプリの「リスト」と同じ書き方） */
 const ICS_FORM_KEY='ikoma-ics-form';
 let _icsRows=null, _icsForm='list';
 function exportSavedCal(id){
@@ -12914,7 +12969,7 @@ function rcRealList(rec, date){
   if(otBaseOf(rec)!=='none' && sl0) list.push({dial:bd, part:otBaseOf(rec), slot:sl0});
   rec.adds.forEach(function(x){
     if(x.dial===''||x.dial==null) return;
-    list.push({dial:x.dial, part:x.part, code:x.code||'ikoma', v:x.v||'',
+    list.push({dial:x.dial, part:x.part, code:x.code||'ikoma', v:x.v||'', wait:x.wait,   // wait：事務所待機。前は渡しておらず「臨時」と出ていた（2027-01-03）
                slot:otAddSlot(x, date)});
   });
   return list.length ? list : null;
@@ -14544,7 +14599,8 @@ window.addEventListener('resize', function(){ rcFit(); });
 /* 1日の詳細：代走・公出・振替の日に、実際に乗るダイヤを乗る順に大きく並べる（2027-01-02 つとむーんTさんより
    「4番と22番を受けているのに、22番の出退勤が出ない。カレンダーのマスは小さくて見にくい」）。
    時刻は出退勤表のまま（同じバスの点検10分は時間外の計算だけで使う） */
-function rcdDuties(iso, r, rec, real, d){
+/* その日に乗るものを、乗る順に1件ずつ（中間ダイヤは前半・後半で2件）。1日の詳細と、カレンダーへの一括保存で使う（2027-01-03 に分けた） */
+function rcdList(iso, r, rec, real, d){
   const own = rlOwnForm(r, real);                       // 14番を A〜F の形で走った日は代走ではない
   const kyu = otIsKyu(rec) || ((!r.rec || !r.slot) && !rlUndecided(r));
   const word = kyu ? (otIsShiteiKyu(iso, rec) ? '指定公出' : '公出') : otSubWord(rec);
@@ -14563,6 +14619,10 @@ function rcdDuties(iso, r, rec, real, d){
     mk(segs[0], half ? (x.part==='second'?'後半':'前半') : '', half ? (ws.length===2 ? ws[x.part==='second'?1:0] : '') : ws[0]);
   });
   list.sort(function(a,b){ return (a.s?rcMin(a.s):9999)-(b.s?rcMin(b.s):9999); });   // 時刻の分からないものは最後
+  return {list:list, own:own, kyu:kyu, word:word, baseOn:baseOn};
+}
+function rcdDuties(iso, r, rec, real, d){
+  const L=rcdList(iso, r, rec, real, d), list=L.list, own=L.own, kyu=L.kyu, word=L.word, baseOn=L.baseOn;
   let h='';
   list.forEach(function(x, i){
     const pv=list[i-1];
